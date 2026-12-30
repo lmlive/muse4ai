@@ -12,7 +12,7 @@ import { ExecutionManager } from "../src/main/execution";
 
 type Handler = (req: { method: string; path: string; body: unknown }, reply: (frames: { status?: number; headers?: [string, string][]; data?: Uint8Array; end?: boolean }[]) => void) => void;
 
-function fakeGateway(opts: { handler: Handler; challenge?: boolean; tokenStatus?: number; vmStates?: string[]; calls?: { url: string; body?: string }[]; socketFails?: number; socketHangs?: number; socketSilent?: number; wakeNeverAnswers?: boolean }) {
+function fakeGateway(opts: { handler: Handler; challenge?: boolean; tokenStatus?: number; tokenNoAnswer?: boolean; vmStates?: string[]; calls?: { url: string; body?: string }[]; socketFails?: number; socketHangs?: number; socketSilent?: number; wakeNeverAnswers?: boolean }) {
   let server!: { onClient: (m: Uint8Array) => void };
   const states = opts.vmStates ? [...opts.vmStates] : null;
   /** The first `socketFails` sockets end in an error instead of opening: the machine behind them is not up yet. */
@@ -28,7 +28,11 @@ function fakeGateway(opts: { handler: Handler; challenge?: boolean; tokenStatus?
         return { ok: true, status: 200, json: async () => ({ endpoint_url: "https://vm-123.metaaivm.com", vm_id: "vm-123", vm_state }) };
       }
       if (url === "/api/hatch/vm/wake") return opts.wakeNeverAnswers ? new Promise<never>(() => undefined) : { ok: true, status: 200, json: async () => ({}) };
-      if (url.startsWith("/api/hatch/token")) return { ok: (opts.tokenStatus ?? 200) === 200, status: opts.tokenStatus ?? 200, json: async () => ({ token: "SECRET-TOKEN" }) };
+      if (url.startsWith("/api/hatch/token")) {
+        // `tokenNoAnswer`: the proxy cut the request — fetch rejects, there is no HTTP status at all.
+        if (opts.tokenNoAnswer) throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" });
+        return { ok: (opts.tokenStatus ?? 200) === 200, status: opts.tokenStatus ?? 200, json: async () => ({ token: "SECRET-TOKEN" }) };
+      }
       return { ok: false, status: 404, json: async () => ({}) };
     },
     openSocket: (url) => {
@@ -170,6 +174,14 @@ describe("Build 2.0 P3a — gateway client (Noise XX over WebCrypto, framed requ
     const err = await c2.connect().catch((e) => e);
     expect(err).toMatchObject({ reason: "connect_failed", detail: { step: "token", status: 401 } });
     expect(String(err.message) + JSON.stringify(err)).not.toContain("SECRET-TOKEN");
+  });
+
+  it("a token request that gets no HTTP answer at all is a network fault, never step token (so not needs_login)", async () => {
+    const c = new GatewayClient(fakeGateway({ handler: () => undefined, tokenNoAnswer: true }));
+    const err = await c.connect().catch((e) => e);
+    expect(err).toMatchObject({ reason: "connect_failed", detail: { step: "network", status: 0 } });
+    expect(classifyGatewaySignal(err.detail.status, err.detail.step, err.message)).toBeNull();
+    expect(String(err.message)).not.toMatch(/kết nối|connection code/i);
   });
 
   it("a file larger than the limit is cut (never buffered past the cap)", async () => {

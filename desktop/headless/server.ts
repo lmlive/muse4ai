@@ -167,10 +167,24 @@ const vault = {
   },
 };
 
+/**
+ * Inside the Linux container `127.0.0.1:7897` is the container itself — the proxy (and its socks5 listener) lives on
+ * the Windows host, reachable only through the docker bridge. A bundle's `socks5://127.0.0.1:7897` therefore dies on
+ * connect, which surfaced as a mute `status 0` and got blamed on the session expiry.
+ */
+function toReachableProxy(url: string): string {
+  if (process.platform !== "linux") return url;
+  const m = /^(socks5h?|http|https):\/\/(?:127\.0\.0\.1|localhost):(\d+)$/i.exec(url.trim());
+  if (!m) return url;
+  if (!fs.existsSync("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")) return url;
+  // The host's HTTP listener is what worked in every live probe; socks5 from the bridge is not served.
+  return `http://172.17.96.1:${m[2]}`;
+}
+
 function proxyUrlForAccount(a: Account): string | null {
   if (proxyOverride) return proxyOverride;
   const override = sessionForAccount(a)?.proxyUrl;
-  if (override !== undefined) return override;
+  if (override !== undefined) return override === "" ? null : toReachableProxy(override);
   if (!a.proxyId) return null;
   const p: Proxy | null = repo.getProxy(a.proxyId);
   if (!p || isDirectProxy(p)) return null;
@@ -319,7 +333,10 @@ if (mode === "mock" && repo.listAccounts().length === 0) {
     const hasCk = !!sessionForAccount(a);
     const patch: Partial<Account> = { execMode: "http", capabilities: { ...ALL_CAPS, ...a.capabilities } };
     if (mode === "mock" && a.state !== "ready") patch.state = "ready";
-    if (mode === "real" && hasCk && (a.state === "new" || a.state === "needs_login")) {
+    // Only a brand-new account with an exported cookie bundle is promoted to ready.
+    // A needs_login account must stay needs_login: restarting the gateway does not
+    // refresh a dead session, it only hid the failure until the first real send.
+    if (mode === "real" && hasCk && a.state === "new") {
       patch.state = "ready";
       patch.stateNote = null;
     }

@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { GatewayClient, GatewayError, type GatewayEnv, type SocketLike } from "../src/shared/gateway/client";
+import { APP_ID, GatewayClient, GatewayError, type GatewayEnv, type SocketLike } from "../src/shared/gateway/client";
 import { normaliseAck, normaliseEvent, normaliseHistory, normaliseSessionList, stripAttachmentMarkers, type GwHistory, type GwSessionState } from "../src/shared/gateway/events";
 import { FS_REQUEST_TIMEOUT_MS, fsBodyAllowed, normaliseFsReply, uploadTarget, uploadToWorkspace, type FsOp } from "../src/shared/gateway/upload";
 import { PFS_OP_BUDGET_MS, profileRawPath, runProfileFs, type PfsOp, type PfsReply } from "../src/shared/gateway/profileFs";
@@ -20,6 +20,59 @@ import { ChannelError, type HttpChannel } from "../src/main/adapter/muse/httpCha
 
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+/**
+ * Muse rejects `/api/hatch/token` with 403 unless the request carries the browser's own same-origin fetch headers
+ * (`sec-fetch-site/mode/dest`) *and* `x-app-id: hatch-web`. Reproduced live 30/12 against muse.ai: identical cookie and
+ * proxy, 403 with our old four headers, 200 as soon as the three Sec-Fetch headers are added.
+ */
+const SEC_FETCH_HEADERS: Record<string, string> = {
+  accept: "application/json, text/plain, */*",
+  "accept-language": "en-US,en;q=0.9",
+  "sec-fetch-site": "same-origin",
+  "sec-fetch-mode": "cors",
+  "sec-fetch-dest": "empty",
+};
+/** Every request gets a hard timeout: Bun's fetch has none, and a stalled proxy held a job forever. */
+export const BUN_HTTP_TIMEOUT_MS = 30_000;
+/** Attempts per request on network errors (ECONNRESET / socket closed / timeout). Muse's edge resets the first try often. */
+export const BUN_HTTP_ATTEMPTS = 3;
+/** Backoff before attempt n+1 (n = failed attempt, 1-based). */
+export const BUN_HTTP_BACKOFF_MS = [200, 600];
+
+export interface BunRetryOpts {
+  attempts?: number;
+  backoff?: number[];
+  timeoutMs?: number;
+  /** Called after a failed attempt (attempt is 1-based). */
+  onError?: (attempt: number, err: unknown) => void;
+}
+
+/**
+ * One HTTP request with the retry policy shared by every call we make to muse.ai: 3 attempts on throw (ECONNRESET,
+ * socket closed, timeout — Muse's edge resets the first try often, GET *and* POST alike) and a hard 30 s timeout.
+ * HTTP statuses are never retried here: the caller decides what a 401/403 means for the account.
+ */
+export async function bunFetchWithRetry(
+  url: string,
+  init: Record<string, unknown>,
+  opts: BunRetryOpts = {},
+): Promise<Response> {
+  const attempts = opts.attempts ?? BUN_HTTP_ATTEMPTS;
+  const backoff = opts.backoff ?? BUN_HTTP_BACKOFF_MS;
+  const timeoutMs = opts.timeoutMs ?? BUN_HTTP_TIMEOUT_MS;
+  let lastErr: unknown = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) } as RequestInit);
+    } catch (e) {
+      lastErr = e;
+      opts.onError?.(attempt, e);
+      if (attempt < attempts) await new Promise((r) => setTimeout(r, backoff[attempt - 1] ?? 600));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
 
 export interface BunChannelDeps {
   /** Cookie header value for muse.ai (e.g. `c_user=...; xs=...; ...`). */
@@ -44,6 +97,8 @@ export class BunDirectChannel implements HttpChannel {
   private fetchWaiters: (() => void)[] = [];
   lastWoke = false;
   lastWake: WakeTraceResult | null = null;
+  /** Test/inspection counter: how many precheck exchanges were made (one per connect attempt that reached the net). */
+  precheckCount = 0;
 
   constructor(private readonly deps: BunChannelDeps) {
     const ua = deps.userAgent ?? DEFAULT_UA;
@@ -58,51 +113,41 @@ export class BunDirectChannel implements HttpChannel {
           "user-agent": ua,
           origin: GW_ORIGIN,
           referer: `${GW_ORIGIN}/`,
+          ...SEC_FETCH_HEADERS,
           cookie,
           ...(init.headers ?? {}),
         };
         const proxy = this.deps.proxyUrl?.() ?? null;
         const trace = process.env.MUSE4AI_HEADLESS_TRACE === "1";
         const method = init.method ?? "GET";
-        const maxAttempts = method === "GET" ? 2 : 1;
-        let lastErr: unknown = null;
-        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-          const fetchInit: Record<string, unknown> = {
-            method,
-            headers,
-            body: init.body,
-          };
-          if (proxy) fetchInit.proxy = proxy;
-          try {
-            const res = await fetch(fullUrl, fetchInit as RequestInit);
-            const rawText = await res.text();
-            if (trace && (!res.ok || url.includes("/api/hatch/"))) {
-              const keys = (() => {
-                try {
-                  const j = JSON.parse(rawText) as Record<string, unknown>;
-                  return Object.keys(j).join(",");
-                } catch {
-                  return `text(${rawText.length})`;
-                }
-              })();
-              console.log(`[bun-channel] ${method} ${url} -> ${res.status} (${keys})`);
+        const fetchInit: Record<string, unknown> = { method, headers, body: init.body };
+        if (proxy) fetchInit.proxy = proxy;
+        const res = await bunFetchWithRetry(fullUrl, fetchInit, {
+          onError: trace
+            ? (attempt, e) =>
+                console.log(
+                  `[bun-channel] ${method} ${url} attempt ${attempt}/${BUN_HTTP_ATTEMPTS} err:`,
+                  String((e as Error)?.message ?? e).slice(0, 180),
+                )
+            : undefined,
+        });
+        const rawText = await res.text();
+        if (trace && (!res.ok || url.includes("/api/hatch/"))) {
+          const keys = (() => {
+            try {
+              const j = JSON.parse(rawText) as Record<string, unknown>;
+              return Object.keys(j).join(",");
+            } catch {
+              return `text(${rawText.length})`;
             }
-            return {
-              ok: res.ok,
-              status: res.status,
-              json: async () => (rawText ? JSON.parse(rawText) : {}),
-            };
-          } catch (e) {
-            lastErr = e;
-            if (trace) {
-              console.log(`[bun-channel] ${method} ${url} attempt ${attempt}/${maxAttempts} err:`, String((e as Error)?.message ?? e).slice(0, 180));
-            }
-            if (attempt < maxAttempts) {
-              await new Promise((r) => setTimeout(r, 150 * attempt));
-            }
-          }
+          })();
+          console.log(`[bun-channel] ${method} ${url} -> ${res.status} (${keys})`);
         }
-        throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+        return {
+          ok: res.ok,
+          status: res.status,
+          json: async () => (rawText ? JSON.parse(rawText) : {}),
+        };
       },
       openSocket: (url): SocketLike => {
         const proxy = this.deps.proxyUrl?.() ?? null;
@@ -143,24 +188,18 @@ export class BunDirectChannel implements HttpChannel {
     const cookie = this.deps.cookie();
     if (!cookie) throw new ChannelError("Thiếu cookie phiên đăng nhập Muse cho tài khoản này", "needs_login", 401);
     const trace = process.env.MUSE4AI_HEADLESS_TRACE === "1";
+    // R90 parity with ElectronHttpChannel: one refusal is a technical failure, two connects in a row is a dead
+    // session. Both the precheck and the GatewayClient's own `/api/session` see the same 403 inside one connect, so
+    // the refusal is counted at most once per connect — otherwise a single refused attempt would already be "two".
+    let authCounted = false;
     try {
-      const ua = this.deps.userAgent ?? DEFAULT_UA;
-      const proxy = this.deps.proxyUrl?.() ?? null;
-      const fetchInit: Record<string, unknown> = {
-        method: "GET",
-        headers: {
-          "user-agent": ua,
-          origin: GW_ORIGIN,
-          referer: `${GW_ORIGIN}/`,
-          cookie,
-        },
-      };
-      if (proxy) fetchInit.proxy = proxy;
-      const res = await fetch(`${GW_ORIGIN}/api/session?vm_state=live`, fetchInit as RequestInit);
-      if (trace) console.log(`[bun-channel] precheck /api/session -> ${res.status}`);
-      if (res.status === 401 || res.status === 403) {
+      const status = await this.precheck(trace);
+      if (status === 401 || status === 403) {
         this.authFails++;
-        throw new ChannelError("Phiên đăng nhập Muse đã hết hạn", "needs_login", res.status);
+        authCounted = true;
+        if (this.authFails >= 2) throw new ChannelError("Phiên đăng nhập Muse đã hết hạn", "needs_login", status);
+      } else if (status > 0) {
+        this.authFails = 0;
       }
     } catch (e) {
       if (e instanceof ChannelError) throw e;
@@ -181,7 +220,7 @@ export class BunDirectChannel implements HttpChannel {
         const status = err.detail.status ?? null;
         const signal = classifyGatewaySignal(status, err.detail.step ?? null, err.message);
         if (signal === "needs_login") {
-          this.authFails++;
+          if (!authCounted) this.authFails++;
           if (this.authFails >= 2) throw new ChannelError(err.message, "needs_login", status);
         } else if (signal) {
           throw new ChannelError(err.message, signal, status);
@@ -190,6 +229,42 @@ export class BunDirectChannel implements HttpChannel {
       }
       throw new ChannelError(String((err as Error)?.message ?? err).slice(0, 300), "connect_failed");
     }
+  }
+
+  /**
+   * Same-origin `GET /api/session?vm_state=live`, with exactly the headers a browser page would send (incl. `x-app-id`
+   * and the Sec-Fetch set — without them Muse answers 403). Retried on network errors; returns 0 when nothing answered.
+   */
+  private async precheck(trace: boolean): Promise<number> {
+    const cookie = this.deps.cookie();
+    if (!cookie) return 401;
+    const ua = this.deps.userAgent ?? DEFAULT_UA;
+    const proxy = this.deps.proxyUrl?.() ?? null;
+    const fetchInit: Record<string, unknown> = {
+      method: "GET",
+      headers: {
+        "user-agent": ua,
+        origin: GW_ORIGIN,
+        referer: `${GW_ORIGIN}/`,
+        ...SEC_FETCH_HEADERS,
+        "x-app-id": APP_ID,
+        cookie,
+      },
+    };
+    if (proxy) fetchInit.proxy = proxy;
+    this.precheckCount++;
+    const res = await bunFetchWithRetry(`${GW_ORIGIN}/api/session?vm_state=live`, fetchInit, {
+      onError: trace
+        ? (attempt, e) =>
+            console.log(
+              `[bun-channel] precheck attempt ${attempt}/${BUN_HTTP_ATTEMPTS} err:`,
+              String((e as Error)?.message ?? e).slice(0, 160),
+            )
+        : undefined,
+    });
+    if (trace) console.log(`[bun-channel] precheck /api/session -> ${res.status}`);
+    await res.text().catch(() => "");
+    return res.status;
   }
 
   async send(sessionId: string, items: SendItem[]): Promise<number> {

@@ -300,7 +300,16 @@ export class GatewayClient {
     const H = { "content-type": "application/json", "x-app-id": APP_ID };
     const tr = await this.env.fetch("/api/hatch/token", { method: "POST", headers: H, body: JSON.stringify({ vmAddress: endpoint, vmName: vm }) }).catch(() => null);
     const tok = (tr?.ok ? await tr.json().catch(() => ({})) : {}) as Record<string, unknown>;
-    if (typeof tok.token !== "string" || !tok.token) throw new GatewayError("Không lấy được mã kết nối của Muse", "connect_failed", { step: "token", status: tr?.status ?? 0 });
+    const tokenStatus = tr?.status ?? 0;
+    if (typeof tok.token !== "string" || !tok.token) {
+      // No HTTP answer at all (reset, proxy cut, timeout) is a network fault, not a rejected login: blaming the
+      // token step made a single transient reset look like an expired session ("Cannot get Muse connection code").
+      throw new GatewayError(
+        tokenStatus === 0 ? "Muse token endpoint did not answer" : "Không lấy được mã kết nối của Muse",
+        "connect_failed",
+        { step: tokenStatus === 0 ? "network" : "token", status: tokenStatus },
+      );
+    }
     let notary = typeof tok.notary_token === "string" ? tok.notary_token : "";
     try {
       const nr = await this.env.fetch("/api/hatch/noise-notary-token", { method: "POST", headers: H, body: JSON.stringify({ vmName: vm }) });

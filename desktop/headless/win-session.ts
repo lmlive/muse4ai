@@ -247,12 +247,40 @@ export function extractWindowsSessions(
         const dbVersion = Number(verRow?.value ?? 0) || 0;
         const rows = db
           .prepare(
-            "SELECT host_key, path, name, value, encrypted_value FROM cookies WHERE host_key LIKE '%muse.ai' OR host_key LIKE '%metaaivm.com' OR host_key LIKE '%facebook.com' OR host_key LIKE '%instagram.com'",
+            "SELECT host_key, path, name, value, expires_utc, encrypted_value FROM cookies WHERE host_key LIKE '%muse.ai' OR host_key LIKE '%metaaivm.com' OR host_key LIKE '%facebook.com' OR host_key LIKE '%instagram.com'",
           )
-          .all() as { host_key: string; path: string; name: string; value: string; encrypted_value: Uint8Array | null }[];
+          .all() as {
+          host_key: string;
+          path: string;
+          name: string;
+          value: string;
+          expires_utc: number | bigint | null;
+          encrypted_value: Uint8Array | null;
+        }[];
         const byHost = new Map<string, Map<string, string>>();
         const matchedHosts = new Set<string>();
+        const nowMs = Date.now();
+        let expired = 0;
+        let foreign = 0;
         for (const r of rows) {
+          // Chromium stores expiry as microseconds since 1601-01-01; 0 means a session cookie (keep it).
+          // Values exceed Number.MAX_SAFE_INTEGER and node:sqlite under Bun returns them as BigInt;
+          // Number(bigint) throws ERR_OUT_OF_RANGE (Bun 1.4.3).
+          const expRaw = r.expires_utc;
+          const expUs: bigint =
+            typeof expRaw === "bigint" ? expRaw : BigInt(Math.trunc(Number(expRaw ?? 0)));
+          const expEpochMs = Number(expUs / 1000n) - 11644473600000;
+          if (expUs > 0n && expEpochMs < nowMs) {
+            expired++;
+            continue;
+          }
+          // Only muse.ai cookies may be sent to muse.ai — hatch.metaaivm.com / facebook / instagram cookies in the same
+          // header bloat it (7.8 KB for liming5) and are exactly the kind of cross-domain cookie Muse's WAF rejects.
+          const host = r.host_key.replace(/^\./, "").toLowerCase();
+          if (!(host === "muse.ai" || host.endsWith(".muse.ai"))) {
+            foreign++;
+            continue;
+          }
           let val = r.value || "";
           if (!val && r.encrypted_value && r.encrypted_value.length) {
             val = decryptChromiumCookie(r.encrypted_value, masterKey, r.host_key, dbVersion) ?? "";
@@ -281,6 +309,11 @@ export function extractWindowsSessions(
         if (pairs.size) {
           const header = [...pairs.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
           cookies.set(acc.id, header);
+          if (expired || foreign) {
+            warnings.push(
+              `Account ${acc.alias} (${acc.id}): skipped ${expired} expired and ${foreign} non-muse.ai cookie(s) at export.`,
+            );
+          }
           if (!pairs.has("hatch_sess") && !pairs.has("hatch_gw")) {
             warnings.push(`Account ${acc.alias} (${acc.id}): cookies exported (${[...matchedHosts].join(",")}), but hatch_sess/hatch_gw not present.`);
           }
