@@ -258,6 +258,25 @@ export const TOOLS: ToolDef[] = [
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     write: true,
   },
+  {
+    name: "muse_resolve_review",
+    title: "Resolve a job needing review",
+    description:
+      "Resolve a job in needs_review without manual GUI clicks: action='import' performs a read-only history reconcile/re-download (no prompt resent, no extra quota); action='dismiss' marks it cancelled and releases conversation locks; action='resend' (staff scope only, refused on employee task turns) requeues a fresh send. Optional wait_seconds (≤ 50) waits for settlement after import/resend.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string" },
+        action: { type: "string", enum: ["import", "dismiss", "resend"] },
+        wait_seconds: { type: "integer", minimum: 0, maximum: API_WAIT_MAX_S, default: 0 },
+      },
+      required: ["job_id", "action"],
+      additionalProperties: false,
+    },
+    outputSchema: jobOutput,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    write: true,
+  },
 ];
 
 /** Tool list as sent to a client of `version` (older revisions do not know title/outputSchema). */

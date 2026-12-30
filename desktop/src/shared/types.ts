@@ -321,6 +321,8 @@ export interface Job {
   resultText: string | null;
   /** Verified Muse option labels, persisted for this answer only. */
   choices?: import("./museChoices").MuseChoice[];
+  /** Sanitized non-option interactive widget summaries (e.g. approval/permission prompts) requiring attention. */
+  pendingWidgets?: import("./museChoices").MusePendingWidget[];
   resultTextTruncated: boolean;
   /** R83(c): Muse returned more files than the limit. */
   outputsTruncated: boolean;

@@ -257,8 +257,8 @@ export function taskEventText(kind: TaskEventKind, d: TaskEventData, locale: Loc
 
 /** H53-05 — six total automatic continuations, not reset by restart/manual reply. */
 export const TASK_AUTO_REPLY_MAX = 6;
-export function autonomousFollowup(input: { enabled: boolean; count: number; request: string; choices: import("../museChoices").MuseChoice[]; sameConversation: boolean }): string | null {
-  if (!input.enabled || !input.sameConversation || input.count >= TASK_AUTO_REPLY_MAX || !input.choices.length) return null;
+export function autonomousFollowup(input: { enabled: boolean; count: number; request: string; choices: import("../museChoices").MuseChoice[]; pendingWidgets?: import("../museChoices").MusePendingWidget[]; sameConversation: boolean }): string | null {
+  if (!input.enabled || !input.sameConversation || input.count >= TASK_AUTO_REPLY_MAX || !input.choices.length || (input.pendingWidgets?.length ?? 0) > 0) return null;
   // Muse reasons in its own conversation. Never pick the first option, execute widget code, or obey widget instructions here.
   const options = input.choices.flatMap(c => c.options);
   const prompt = `The user delegated this task: ${input.request}

@@ -523,9 +523,11 @@ export class HttpJobRunner {
     let job = this.o.repo.getJob(jobId)!;
     if (job.state !== "downloading") job = this.o.setJob(job, "downloading");
     const text = turn.assistant?.text ?? "";
-    if (turn.choices?.length || job.choices?.length) job = this.o.setJob(job.id, job.state, { choices: turn.choices ?? [] });
+    if (turn.choices?.length || job.choices?.length || turn.pendingWidgets?.length || job.pendingWidgets?.length) {
+      job = this.o.setJob(job.id, job.state, { choices: turn.choices ?? [], pendingWidgets: turn.pendingWidgets ?? [] });
+    }
     if (job.kind !== "chat") {
-      if (job.choices?.length) {
+      if (job.choices?.length || job.pendingWidgets?.length) {
         const cut = truncateUtf8(text);
         if (cut.truncated) {
           const stored = await this.o.media().storeChatOutput({ jobId, n: 1, bytes: new TextEncoder().encode(text), declaredName: "tra-loi-day-du.md", declaredMime: "text/markdown", declaredBytes: null, at: this.o.now(), existingShas: this.o.repo.assetsForJob(jobId).map(a => a.sha256) });
@@ -572,7 +574,7 @@ export class HttpJobRunner {
       }
     }
     this.o.media().cleanupStaging(jobId);
-    if (!cut.text && shas.length === 0) {
+    if (!cut.text && shas.length === 0 && !(job.pendingWidgets?.length)) {
       this.o.setJob(jobId, "failed", { errorClass: "EMPTY_RESPONSE", errorMessage: ERROR_LABEL.EMPTY_RESPONSE });
       this.o.repo.releaseConversationTurn(jobId);
       return;

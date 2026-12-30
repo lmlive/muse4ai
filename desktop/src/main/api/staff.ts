@@ -95,9 +95,13 @@ export interface ApiTask {
   version: number;
   /** Staff permission only (AC-API-03). */
   account?: string | null;
+  /** True when the latest turn has pending non-option Muse widgets or an underlying job in needs_review. */
+  needs_human?: boolean;
+  /** Staff permission only: underlying job id when the latest turn is in needs_review (pass to muse_resolve_review). */
+  review_job_id?: string | null;
   // ---- the full view (GET /v1/tasks/{code}, task_get, task_wait and every call that changes a task)
   prompt?: string;
-  result?: { text: string; truncated: boolean; choices?: import("../../shared/museChoices").MuseChoice[]; files: ApiTaskFile[] } | null;
+  result?: { text: string; truncated: boolean; choices?: import("../../shared/museChoices").MuseChoice[]; pending_widgets?: import("../../shared/museChoices").MusePendingWidget[]; files: ApiTaskFile[] } | null;
   turns?: {
     no: number;
     message: string;
@@ -108,7 +112,7 @@ export interface ApiTask {
     started_at: string | null;
     ended_at: string | null;
     origin?: "user" | "autonomous";
-    answer: { text: string; truncated: boolean; choices?: import("../../shared/museChoices").MuseChoice[] } | null;
+    answer: { text: string; truncated: boolean; choices?: import("../../shared/museChoices").MuseChoice[]; pending_widgets?: import("../../shared/museChoices").MusePendingWidget[] } | null;
     files: ApiTaskFile[];
     account?: string | null;
   }[];
@@ -316,18 +320,23 @@ export class StaffApi {
         started_at: iso(turn.startedAt),
         ended_at: iso(turn.endedAt),
         origin: turn.origin ?? "user",
-        answer: turn.answer ? { ...turn.answer, text: publicMuseText(turn.answer.text) } : null,
+        answer: turn.answer ? { text: publicMuseText(turn.answer.text), truncated: turn.answer.truncated, choices: turn.answer.choices ?? [], pending_widgets: turn.answer.pendingWidgets ?? [] } : null,
         files: this.fileLinks(turn.files, base, ctx),
       };
       if (staff) row.account = this.alias(turn.accountId);
       return row;
     });
     const last = turns[turns.length - 1];
+    const lastRaw = d.turns[d.turns.length - 1];
+    const inReview = lastRaw?.jobState === "needs_review";
+    const pendingCount = last?.answer?.pending_widgets?.length ?? 0;
     return {
       ...this.taskItem(d.task, ctx, locale),
+      needs_human: inReview || pendingCount > 0,
+      ...(staff && inReview && lastRaw?.jobId ? { review_job_id: lastRaw.jobId } : {}),
       prompt: d.task.prompt,
       // What the newest message got back; null while that message is still waiting or running.
-      result: last && last.status === "done" && last.answer ? { text: last.answer.text, truncated: last.answer.truncated, choices: last.answer.choices ?? [], files: last.files } : null,
+      result: last && last.status === "done" && last.answer ? { text: last.answer.text, truncated: last.answer.truncated, choices: last.answer.choices ?? [], pending_widgets: last.answer.pending_widgets ?? [], files: last.files } : null,
       turns,
       events: d.events.map((e) => ({ at: iso(e.at), kind: e.kind, text: taskEventText(e.kind, e.data, locale, { showAccounts: staff }) })),
     };
@@ -533,6 +542,7 @@ export class StaffApi {
           alias: a.alias,
           group: ACCOUNT_GROUP[a.state],
           state: a.state,
+          state_note: a.stateNote ? tl(apiLocale(), a.stateNote) : null,
           employee: owner ? { id: owner.id, handle: owner.handle, name: owner.name } : null,
           // An employee can be moved here: ready and working for nobody (AC-SWP-06).
           available: !owner && a.state === "ready",

@@ -14,8 +14,8 @@ afterEach(async () => {
 });
 
 const nov2 = () => new Date(2026, 10, 2).getTime();
-// R76 fields + Build 2.0 R109 `execution` (how the account sends now).
-const ITEM_KEYS = ["alias", "execution", "group", "quota", "waiting_until"];
+// R76 fields + Build 2.0 R109 `execution` (how the account sends now) + fork granular `state`/`state_note`.
+const ITEM_KEYS = ["alias", "execution", "group", "quota", "state", "state_note", "waiting_until"];
 const QUOTA_KEYS = [
   "additional_expiry_label",
   "additional_remaining_label",
@@ -68,6 +68,8 @@ describe("AC-QTA-12: quota in status (REST + MCP)", () => {
       expect(first).toEqual({
         alias: "Mây",
         group: "ready",
+        state: "ready",
+        state_note: null,
         waiting_until: null,
         quota: {
           plan: "Free plan",

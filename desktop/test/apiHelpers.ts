@@ -5,7 +5,7 @@ import { ApiController, type ApiControllerDeps } from "../src/main/api/controlle
 import { freePort } from "../src/main/api/tunnel";
 import type { JobRow } from "../src/main/repo";
 import { Services } from "../src/main/services";
-import type { ApiAccess } from "../src/shared/types";
+import type { Account, ApiAccess } from "../src/shared/types";
 import type { Harness } from "./helpers";
 
 export const FIXTURES = path.join(__dirname, "fixtures", "media");
@@ -118,6 +118,13 @@ export async function makeApi(
     subscribeJobs: (fn) => {
       const l = (type: string, payload: unknown) => {
         if (type === "job" && payload) fn(payload as JobRow);
+      };
+      h.listeners.add(l);
+      return () => void h.listeners.delete(l);
+    },
+    subscribeAccounts: (fn) => {
+      const l = (type: string, payload: unknown) => {
+        if (type === "account" && payload) fn(payload as Account);
       };
       h.listeners.add(l);
       return () => void h.listeners.delete(l);

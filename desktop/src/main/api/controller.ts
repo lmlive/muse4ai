@@ -11,7 +11,7 @@ import { openApiDocument } from "../../shared/api/openapi";
 import { ApiError } from "../../shared/api/problem";
 import { RateLimiter } from "../../shared/api/rateLimit";
 import { registerSecret } from "../../shared/redact";
-import type { ApiAccess, ApiDomainProxy, ApiKeyView, ApiRequestLog, ApiScope, ApiStatus, DomainStatus, Settings, TunnelStatus } from "../../shared/types";
+import type { Account, ApiAccess, ApiDomainProxy, ApiKeyView, ApiRequestLog, ApiScope, ApiStatus, DomainStatus, Settings, TunnelStatus } from "../../shared/types";
 import { CommandError, type Coordinator, type Notice } from "../coordinator";
 import { t } from "../../shared/i18n";
 import type { JobRow, Repo } from "../repo";
@@ -29,6 +29,7 @@ import { StaffApi } from "./staff";
 import { ApiStore, keyView } from "./store";
 import type { Staff } from "../employee/wire";
 import { TunnelManager, type TunnelDeps } from "./tunnel";
+import { WebhookNotifier, type WebhookDeps } from "./webhook";
 
 // Owns the agent API: settings → HTTP server + tunnel, keys, request log (spec §4.8, F12).
 
@@ -42,6 +43,10 @@ export interface ApiControllerDeps {
   notify?: (n: Notice) => void;
   log: (level: "info" | "warn" | "error", scope: string, msg: string, data?: Record<string, unknown>) => void;
   subscribeJobs: (fn: (job: JobRow) => void) => () => void;
+  /** Optional account state change subscription for webhook alerts. */
+  subscribeAccounts?: (fn: (account: Account) => void) => () => void;
+  /** Optional webhook notifier overrides (tests); defaults to MUSE4AI_WEBHOOK_URL env config. */
+  webhook?: WebhookDeps;
   version: string;
   binDir: string;
   now?: () => number;
@@ -75,6 +80,7 @@ export class ApiController {
   readonly tunnel: TunnelManager;
   readonly caddy: CaddyManager;
   readonly monitor: DomainMonitor;
+  readonly webhook: WebhookNotifier;
   /** This install's own OAuth 2.1 server: apps connect without an API key being shared (R131–R141). */
   readonly oauth: OAuthService;
   private server: ApiServer;
@@ -90,6 +96,7 @@ export class ApiController {
   private emitTimer: NodeJS.Timeout | null = null;
   /** Fires when the oldest waiting connection request runs out, so the window drops it without another event. */
   private expiryTimer: NodeJS.Timeout | null = null;
+  private webhookUnsubs: (() => void)[] = [];
   private stopped = false;
 
   constructor(private d: ApiControllerDeps) {
@@ -205,6 +212,15 @@ export class ApiController {
     }
     if (token) registerSecret(token);
     this.tunnel.setHasToken(!!token);
+    this.webhook = new WebhookNotifier({
+      ...d.webhook,
+      now: d.webhook?.now ?? (() => this.now()),
+      log: d.webhook?.log ?? ((level, msg, data) => d.log(level, "webhook", msg, data)),
+    });
+    if (this.webhook.active) {
+      this.webhookUnsubs.push(d.subscribeJobs((j) => this.webhook.onJob(d.repo.getJob(j.id) ?? j)));
+      if (d.subscribeAccounts) this.webhookUnsubs.push(d.subscribeAccounts((a) => this.webhook.onAccount(a)));
+    }
   }
 
   private now(): number {
@@ -277,6 +293,8 @@ export class ApiController {
     if (this.expiryTimer) clearTimeout(this.expiryTimer);
     this.expiryTimer = null;
     this.monitor.stop();
+    for (const off of this.webhookUnsubs.splice(0)) off();
+    this.webhook.stop();
     await Promise.all([this.tunnel.stop(), this.caddy.stop(), this.server.close()]);
   }
 

@@ -95,6 +95,7 @@ const ROUTES: Route[] = [
   { template: "/v1/jobs", methods: ["GET", "POST"], auth: "key", match: /^\/v1\/jobs$/ },
   { template: "/v1/jobs/{id}", methods: ["GET"], auth: "key", match: /^\/v1\/jobs\/([^/]+)$/ },
   { template: "/v1/jobs/{id}/cancel", methods: ["POST"], auth: "key", match: /^\/v1\/jobs\/([^/]+)\/cancel$/ },
+  { template: "/v1/jobs/{id}/resolve", methods: ["POST"], auth: "key", match: /^\/v1\/jobs\/([^/]+)\/resolve$/ },
   { template: "/v1/references", methods: ["POST"], auth: "key", match: /^\/v1\/references$/ },
   // Build 4.1 AC-CLN-01 — an agent moves one of its own outputs to the OS trash.
   { template: "/v1/assets/{id}", methods: ["DELETE"], auth: "key", match: /^\/v1\/assets\/([^/]+)$/ },
@@ -370,6 +371,18 @@ export class ApiServer {
         this.take(key!, "read");
         await this.drain(req, API_JSON_MAX_BYTES);
         return this.json(res, 200, this.d.service.cancel(key!, id, base));
+      case "/v1/jobs/{id}/resolve": {
+        this.take(key!, "read");
+        const body = await this.readJson(req);
+        const gone = disconnectSignal(res);
+        try {
+          const job = await this.d.service.resolveReview(key!, id, body, { base, signal: gone.signal });
+          if (res.destroyed) return;
+          return this.json(res, 200, job);
+        } finally {
+          gone.dispose();
+        }
+      }
       case "/v1/references": {
         this.take(key!, "upload");
         const ct = String(req.headers["content-type"] ?? "").toLowerCase();

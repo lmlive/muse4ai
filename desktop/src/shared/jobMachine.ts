@@ -1,3 +1,4 @@
+import type { ExecPath } from "./execution";
 import type { ErrorClass, JobState } from "./types";
 
 // Spec §4.1 — job lifecycle.
@@ -71,11 +72,15 @@ export function isRetryableError(e: ErrorClass | null): boolean {
  */
 export const TASK_TURN_HIDDEN: readonly JobAction[] = ["changeAccount", "retry", "resend", "recreate", "editResend"];
 
-export function allowedActions(state: JobState, ctx: { errorClass?: ErrorClass | null; remoteRef?: string | null; taskTurn?: boolean } = {}): JobAction[] {
+export function allowedActions(
+  state: JobState,
+  ctx: { errorClass?: ErrorClass | null; remoteRef?: string | null; execPath?: ExecPath | null; hasRemoteSession?: boolean; taskTurn?: boolean } = {},
+): JobAction[] {
   let list = ACTIONS[state];
   if (ctx.taskTurn) list = list.filter((a) => !TASK_TURN_HIDDEN.includes(a));
   if (state === "failed" && !isRetryableError(ctx.errorClass ?? null)) list = list.filter((a) => a !== "retry");
-  if (state === "needs_review" && !ctx.remoteRef) list = list.filter((a) => a !== "importFromHistory");
+  const canImport = !!ctx.remoteRef || (ctx.execPath === "http" && !!ctx.hasRemoteSession);
+  if (state === "needs_review" && !canImport) list = list.filter((a) => a !== "importFromHistory");
   return list;
 }
 
@@ -89,7 +94,7 @@ const TRANSITIONS: Record<JobState, JobState[]> = {
   downloading: ["completed", "download_retry", "failed", "needs_review"],
   download_retry: ["downloading", "failed", "needs_review"],
   retry_wait: ["queued", "cancelled", "held"],
-  needs_review: ["downloading", "queued", "cancelled", "completed"],
+  needs_review: ["submitting", "downloading", "queued", "cancelled", "completed"],
   completed: [],
   failed: ["queued"],
   cancelled: ["queued"],

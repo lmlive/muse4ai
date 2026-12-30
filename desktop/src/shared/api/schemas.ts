@@ -244,7 +244,22 @@ export const mcpListSchema = z
     cursor: z.string().max(40).optional(),
   })
   .strict();
+export const resolveReviewSchema = z
+  .object({
+    action: z.enum(["import", "dismiss", "resend"]),
+    wait_seconds: z.number().int().min(0).max(API_WAIT_MAX_S).optional(),
+  })
+  .strict();
+export type ResolveReviewBody = z.infer<typeof resolveReviewSchema>;
+
 export const mcpCancelSchema = z.object({ job_id: z.string().min(1).max(100) }).strict();
+export const mcpResolveReviewSchema = z
+  .object({
+    job_id: z.string().min(1).max(100),
+    action: z.enum(["import", "dismiss", "resend"]),
+    wait_seconds: z.number().int().min(0).max(API_WAIT_MAX_S).optional(),
+  })
+  .strict();
 /** Build 4.1 AC-CLN-08 — `muse_delete_output`. */
 export const mcpDeleteOutputSchema = z.object({ asset_id: z.string().min(1).max(100) }).strict();
 export const mcpStatusSchema = z.object({}).strict();

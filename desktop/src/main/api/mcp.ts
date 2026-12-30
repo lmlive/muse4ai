@@ -45,7 +45,7 @@ function readResource(params: Record<string, unknown> | undefined): { result: Re
   return { result: { contents: [{ uri: GUIDE_RESOURCE.uri, mimeType: GUIDE_RESOURCE.mimeType, text: skillBody() }] } };
 }
 import { sniffImageMime } from "../../shared/validate";
-import { mcpCancelSchema, mcpChatSchema, mcpDeleteOutputSchema, mcpExtendSchema, mcpGenerateSchema, mcpGetExtendSchema, mcpGetJobSchema, mcpListSchema, mcpStatusSchema, parseOrThrow } from "../../shared/api/schemas";
+import { mcpCancelSchema, mcpChatSchema, mcpDeleteOutputSchema, mcpExtendSchema, mcpGenerateSchema, mcpGetExtendSchema, mcpGetJobSchema, mcpListSchema, mcpResolveReviewSchema, mcpStatusSchema, parseOrThrow } from "../../shared/api/schemas";
 import { MCP_INLINE_FILES_MAX, MCP_INLINE_TOTAL_MAX } from "../../shared/chat";
 import { scopeAllows, scopeRefusal } from "../../shared/api/scope";
 import { STAFF_TOOLS, type StaffToolName } from "../../shared/api/staffTools";
@@ -383,6 +383,11 @@ export class McpHandler {
         const job = s.cancel(ctx, a.job_id, req.base);
         return { text: jobLine(job), data: { job }, jobs: [job] };
       }
+      case "muse_resolve_review": {
+        const a = parseOrThrow(mcpResolveReviewSchema, args);
+        const job = await s.resolveReview(ctx, a.job_id, { action: a.action, ...(a.wait_seconds !== undefined ? { wait_seconds: a.wait_seconds } : {}) }, { base: req.base, signal: req.signal });
+        return { text: jobLine(job), data: { job }, jobs: [job] };
+      }
       case "muse_delete_output": {
         const a = parseOrThrow(mcpDeleteOutputSchema, args);
         const r = await s.trashOutput(ctx, a.asset_id);
@@ -459,7 +464,9 @@ function jobLine(j: ApiJob): string {
   const err = j.error ? ` — ${j.error.code}: ${j.error.message}` : j.note ? ` — ${j.note}` : "";
   const conv = j.conversation_id ? ` conversation_id=${j.conversation_id}` : "";
   const answer = j.result ? `\nMuse answered${j.result.text_truncated ? " (cut at 1 MiB — full text is the .md output)" : ""}:\n${j.result.text.slice(0, 20_000)}${j.result.text.length > 20_000 ? "\n[…see structured result.text]" : ""}` : "";
-  return `job ${j.id}: ${j.status} (${j.label})${conv}${err}${answer}${j.result?.choices?.length ? `\nMuse options: ${JSON.stringify(j.result.choices)}` : ""}${out}`;
+  const widgets = j.result?.pending_widgets?.length ? `\nPending Muse widgets (action may be needed): ${JSON.stringify(j.result.pending_widgets)}` : "";
+  const review = j.review_actions?.length ? `\nReview actions: ${j.review_actions.join(", ")}` : "";
+  return `job ${j.id}: ${j.status} (${j.label})${conv}${err}${review}${answer}${j.result?.choices?.length ? `\nMuse options: ${JSON.stringify(j.result.choices)}` : ""}${widgets}${out}`;
 }
 
 function chainLine(c: ApiChain): string {

@@ -14,11 +14,11 @@ import {
   API_WAITS_PER_KEY,
   API_WAITS_TOTAL,
 } from "../../shared/api/constants";
-import { apiStatus, chainSettled, isSettled, statesFor, toApiChain, toApiJob, toApiOutput, type ApiChain, type ApiJob, type ApiJobStatus, type ApiOutput } from "../../shared/api/jobView";
+import { apiStatus, chainSettled, isSettled, statesFor, toApiChain, toApiJob, toApiOutput, type ApiChain, type ApiJob, type ApiJobStatus, type ApiOutput, type ReviewAction } from "../../shared/api/jobView";
 import { MUSE_EXTEND_MAX_STEPS, museExtendEligibility } from "../../shared/museExtend";
 import { ApiError } from "../../shared/api/problem";
 import { scopeAllows, scopeRefusal } from "../../shared/api/scope";
-import { chatCreateSchema, createJobSchema, extendSchema, normaliseChat, normaliseCreate, normaliseExtend, parseOrThrow, type NormalisedExtend } from "../../shared/api/schemas";
+import { chatCreateSchema, createJobSchema, extendSchema, normaliseChat, normaliseCreate, normaliseExtend, parseOrThrow, resolveReviewSchema, type NormalisedExtend } from "../../shared/api/schemas";
 import { CHAT_ATTACH_MAX, CHAT_PROMPT_MAX, claimsDocument, extOf } from "../../shared/chat";
 import type { AccountExecution } from "../../shared/execution";
 import { capKey } from "../../shared/scheduler";
@@ -26,7 +26,9 @@ import { vibesStatus } from "../../shared/vibes";
 import { quotaView } from "../../shared/quota";
 import { downloadSignature, fingerprint, verifyDownloadSignature } from "../../shared/api/signing";
 import { REF_MIMES } from "../../shared/constants";
-import { TERMINAL } from "../../shared/jobMachine";
+import { allowedActions, TERMINAL } from "../../shared/jobMachine";
+import { isTaskTurnRequest } from "../../shared/employee";
+import { tl, type Locale } from "../../shared/i18n";
 import type { Account, AccountState, ApiScope, Asset, CapabilityKey, ExtendChain, VibesStatus } from "../../shared/types";
 import { sniffMediaMime, validatePrompt } from "../../shared/validate";
 import { CommandError, type Coordinator } from "../coordinator";
@@ -44,13 +46,15 @@ const iso = (t: number | null | undefined) => (typeof t === "number" && t > 0 ? 
  * R76 — one account as an agent sees it: the alias it can pass as `account`, its group, and the stored Usage snapshot
  * (as Muse shows it; never a read, never identity/proxy/raw errors).
  */
-export function accountItem(a: Account, now: number, exec?: AccountExecution | null) {
+export function accountItem(a: Account, now: number, exec?: AccountExecution | null, locale?: Locale) {
   const v = quotaView(a.quota, now);
   const q = v.known ? a.quota! : null;
   const add = q?.additional ?? null;
   return {
     alias: a.alias,
     group: ACCOUNT_GROUP[a.state],
+    state: a.state,
+    state_note: a.stateNote ? (locale ? tl(locale, a.stateNote) : a.stateNote) : null,
     waiting_until: a.state === "limit_reached" || a.state === "cooling_down" ? iso(a.stateUntil) : null,
     quota: {
       plan: q?.plan ?? null,
@@ -175,7 +179,7 @@ export class ApiService {
       service: BRAND.id,
       version: this.d.version,
       capabilities: Object.fromEntries((Object.keys(caps) as CapabilityKey[]).map((k) => [CAP_API_NAME[k], caps[k]])),
-      accounts: { total: accounts.length, ...groups, items: accounts.map((a) => accountItem(a, this.d.now(), execs.get(a.id) ?? null)) },
+      accounts: { total: accounts.length, ...groups, items: accounts.map((a) => accountItem(a, this.d.now(), execs.get(a.id) ?? null, apiLocale())) },
       // Build 2.0 R97/R109 — the direct channel app-wide (never tokens or Muse ids).
       bridge: { http_enabled: br?.httpEnabled ?? false, http_compat: br?.compat ?? "unknown", last_check_at: iso(br?.lastCheckAt ?? null), last_check_ok: br?.lastCheckOk ?? null },
       // R53 (7): Vibes side of the same accounts — logging in and switching Vibes happen only in the app (R26).
@@ -640,6 +644,31 @@ export class ApiService {
     }
   }
 
+  /**
+   * POST /v1/jobs/{id}/resolve and `muse_resolve_review` — automated review resolution.
+   * `import` (read-only history reconcile/re-download) and `dismiss` (cancel + unlock conversation) require `generate`
+   * on the caller's own jobs; `staff` may also resolve any job (including employee task turns) and call `resend`.
+   */
+  async resolveReview(ctx: KeyCtx, jobId: string, raw: unknown, opts: { base: string; signal?: AbortSignal }): Promise<ApiJob> {
+    this.requireScope(ctx, "generate");
+    const b = parseOrThrow(resolveReviewSchema, raw);
+    if (b.action === "resend") this.requireScope(ctx, "staff");
+    const j = scopeAllows(ctx.scope, "staff") ? this.d.repo.getJob(jobId) : this.own(ctx, jobId);
+    if (!j) throw new ApiError(404, "not_found", "Không có lượt này trong các lượt của khoá");
+    let updated: JobRow;
+    try {
+      updated = this.d.coord.resolveReview(jobId, b.action);
+    } catch (e) {
+      if (e instanceof CommandError) throw new ApiError(409, "job_not_in_review", e.message);
+      throw e;
+    }
+    const waitS = b.wait_seconds ?? 0;
+    if (waitS > 0 && b.action !== "dismiss" && !isSettled(updated.state)) {
+      updated = await this.waitFor(ctx, jobId, waitS, (x) => isSettled(x.state), opts.signal);
+    }
+    return this.view(updated, opts.base, ctx.id);
+  }
+
   // ---------------------------------------------------------------- trash an own output (Build 4.1 AC-CLN-01…08)
   /** One in-flight move per asset, so two calls at once make one trip to the OS trash (AC-CLN-02). */
   private trashing = new Map<string, Promise<boolean>>();
@@ -747,7 +776,19 @@ export class ApiService {
 
   view(j: JobRow, base: string, keyId: string): ApiJob {
     const alias = j.accountId ? (this.d.repo.getAccount(j.accountId)?.alias ?? null) : null;
-    return toApiJob(j, this.d.repo.assetsForJob(j.id), alias, (a) => this.link(base, a, keyId), (a) => this.conversationOf(a), apiLocale());
+    const reviewActions: ReviewAction[] =
+      j.state === "needs_review"
+        ? allowedActions(j.state, {
+            errorClass: j.errorClass,
+            remoteRef: j.remoteRef,
+            execPath: j.execPath,
+            hasRemoteSession: !!j.remoteSessionId,
+            taskTurn: isTaskTurnRequest(j.clientRequestId),
+          })
+            .map((a): ReviewAction | null => (a === "importFromHistory" ? "import" : a === "dismiss" ? "dismiss" : a === "resend" ? "resend" : null))
+            .filter((x): x is ReviewAction => x !== null)
+        : [];
+    return toApiJob(j, this.d.repo.assetsForJob(j.id), alias, (a) => this.link(base, a, keyId), (a) => this.conversationOf(a), apiLocale(), reviewActions);
   }
 
   async thumbnail(assetId: string): Promise<Buffer | null> {

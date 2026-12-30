@@ -1,5 +1,7 @@
 node_modules/
 dist/
+.headless-data/
+muse-sessions.json
 release/
 out/
 *.log

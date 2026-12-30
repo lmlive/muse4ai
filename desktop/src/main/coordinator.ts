@@ -1571,7 +1571,7 @@ export class Coordinator {
       this.notifyChainEnd(chain.id);
     } else if (job.state === "cancelled" && (live || chain.status === "needs_review")) {
       this.repo.updateChain(chain.id, { status: "stopped", reason: from === "needs_review" ? `Đã bỏ lần ${k}` : `Lần ${k} đã huỷ` }, now);
-    } else if ((job.state === "queued" || job.state === "downloading") && from === "needs_review" && chain.status === "needs_review") {
+    } else if ((job.state === "queued" || job.state === "downloading" || job.state === "submitting") && from === "needs_review" && chain.status === "needs_review") {
       this.repo.updateChain(chain.id, { status: "running", reason: null }, now);
     } else if (job.state === "completed") {
       return; // handled by completeChainStep inside its transaction
@@ -2122,18 +2122,43 @@ export class Coordinator {
   resolveReview(jobId: string, resolution: "import" | "resend" | "dismiss"): JobRow {
     const j = this.mustJob(jobId);
     if (j.state !== "needs_review") throw new CommandError("Lượt không cần xem lại", "state");
-    if (resolution === "dismiss") return this.setJob(j, "cancelled", {});
+    if (resolution === "dismiss") {
+      this.repo.clearMuseUnresolved(j.id);
+      return this.setJob(j, "cancelled", {});
+    }
     if (resolution === "resend") {
       // Build 4.0 AC-TSK-06 — Muse may already have this turn: only “Chạy lại” at the task sends it again.
       if (isTaskTurnRequest(j.clientRequestId)) throw new CommandError(STAFF_TURN_RETRY, "state");
-      const out = this.setJob(j, "queued", { accountId: null, remoteRef: null, submitIntentAt: null, acceptedAt: null, errorClass: null, errorMessage: null, preSubmitFailures: 0, downloadAttempts: 0 });
+      this.repo.clearMuseUnresolved(j.id);
+      const out = this.setJob(j, "queued", {
+        accountId: null,
+        remoteRef: null,
+        remoteSessionId: null,
+        baselineUserMsgs: null,
+        submitIntentAt: null,
+        acceptedAt: null,
+        errorClass: null,
+        errorMessage: null,
+        preSubmitFailures: 0,
+        downloadAttempts: 0,
+      });
       this.requestSchedule();
       return out;
     }
-    if (!j.remoteRef || !j.accountId) throw new CommandError(j.site === "vibes" ? "Không có mã lượt Vibes để kiểm lại" : "Không có liên kết tới lượt bên Muse để nhập lại", "state");
-    const out = this.setJob(j, "downloading", { errorClass: null, errorMessage: null });
-    this.requestSchedule();
-    return out;
+    if (j.remoteRef && j.accountId) {
+      const out = this.setJob(j, "downloading", { errorClass: null, errorMessage: null });
+      this.requestSchedule();
+      return out;
+    }
+    if (j.execPath === "http" && j.remoteSessionId && j.accountId) {
+      // Direct-channel read-only recovery: accepted turns re-enter follow/collect, unaccepted turns reconcile history
+      // without ever resending the prompt.
+      const nextState = j.acceptedAt !== null ? "downloading" : "submitting";
+      const out = this.setJob(j, nextState, { errorClass: null, errorMessage: null });
+      this.requestSchedule();
+      return out;
+    }
+    throw new CommandError(j.site === "vibes" ? "Không có mã lượt Vibes để kiểm lại" : "Không có liên kết tới lượt bên Muse để nhập lại", "state");
   }
 
   /** Build 2.0 R85 — one Hỏi đáp conversation by its app handle: turns in order, owner account, whether a turn is open. */

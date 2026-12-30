@@ -190,7 +190,16 @@ export function openApiDocument(version: string, staff = true): Record<string, u
             prompt: { type: "string" },
             path: { type: ["string", "null"], enum: ["http", "ui", null], description: "How the send went to Muse (direct channel or the Muse web page)" },
             conversation_id: { type: ["string", "null"], description: "App handle of the Muse conversation (opaque, mc_…)" },
-            result: { type: ["object", "null"], properties: { text: { type: "string" }, text_truncated: { type: "boolean" }, choices: { type: "array", items: { type: "object", properties: { options: { type: "array", items: { type: "string" } } } } } }, description: "Muse's answer for succeeded chats or finished media turns in needs_review/failed (≤ 1 MiB; the full text is a .md output when cut). Use conversation_id to reply in the same conversation. Verified option labels are returned in choices; send a label or your own answer as a chat prompt using conversation_id. No executable widget actions or internal Muse ids are exposed" },
+            result: {
+              type: ["object", "null"],
+              properties: {
+                text: { type: "string" },
+                text_truncated: { type: "boolean" },
+                choices: { type: "array", items: { type: "object", properties: { options: { type: "array", items: { type: "string" } } } } },
+                pending_widgets: { type: "array", items: { type: "object", properties: { kind: { type: "string" }, title: { type: "string" }, count: { type: "integer" } } } },
+              },
+              description: "Muse's answer for succeeded chats or finished media turns in needs_review/failed (≤ 1 MiB; the full text is a .md output when cut). Use conversation_id to reply in the same conversation. Verified option labels are returned in choices; non-option interactive widgets are summarized read-only in pending_widgets. No executable widget actions or internal Muse ids are exposed",
+            },
             warnings: { type: "array", items: { type: "string", enum: ["outputs_truncated"] } },
             status: { type: "string", enum: ["queued", "running", "needs_review", "succeeded", "failed", "cancelled"] },
             state: { type: "string", description: "Internal state (queued, preparing, submitting, generating, downloading, …)" },
@@ -199,6 +208,7 @@ export function openApiDocument(version: string, staff = true): Record<string, u
             error: { type: ["object", "null"], properties: { code: { type: "string" }, message: { type: "string" } } },
             note: { type: ["string", "null"] },
             needs_human: { type: "boolean" },
+            review_actions: { type: "array", items: { type: "string", enum: ["import", "dismiss", "resend"] } },
             created_at: { type: "string", format: "date-time" },
             updated_at: { type: "string", format: "date-time" },
             completed_at: { type: ["string", "null"], format: "date-time" },
@@ -258,6 +268,32 @@ export function openApiDocument(version: string, staff = true): Record<string, u
       },
       "/v1/jobs/{id}/cancel": {
         post: { summary: "Cancel an unfinished job", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { "200": { description: "Cancelled" }, ...errors(401, 403, 404, 409, 429) } },
+      },
+      "/v1/jobs/{id}/resolve": {
+        post: {
+          summary: "Resolve a job in needs_review (import read-only from history, dismiss, or staff-only resend)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["action"],
+                  additionalProperties: false,
+                  properties: {
+                    action: { type: "string", enum: ["import", "dismiss", "resend"] },
+                    wait_seconds: { type: "integer", minimum: 0, maximum: API_WAIT_MAX_S, default: 0 },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": { description: "Resolved job", content: { "application/json": { schema: { $ref: "#/components/schemas/Job" } } } },
+            ...errors(400, 401, 403, 404, 409, 429),
+          },
+        },
       },
       "/v1/references": {
         post: {

@@ -1,4 +1,4 @@
-import { readMuseChoices, type MuseChoice } from "../museChoices";
+import { readMuseChoices, readPendingWidgets, type MuseChoice, type MusePendingWidget } from "../museChoices";
 import type { RawEvent } from "./client";
 
 // Normalised views of Muse gateway data (Build 2.0 R83, R93, R94). Pure: used by the page bundle to shrink what it
@@ -124,6 +124,7 @@ export interface GwTurn {
   status: string | null;
   files: GwFile[];
   choices?: MuseChoice[];
+  pendingWidgets?: MusePendingWidget[];
 }
 
 export interface GwHistory {
@@ -179,6 +180,8 @@ export function normaliseHistory(data: unknown): GwHistory | null {
       const payload = isObj(raw.payload) ? raw.payload : {};
       const choices = readMuseChoices(payload.widgets);
       if (choices.length) cur.choices = [...(cur.choices ?? []), ...choices].slice(0, 20);
+      const pendingWidgets = readPendingWidgets(payload.widgets);
+      if (pendingWidgets.length) cur.pendingWidgets = [...(cur.pendingWidgets ?? []), ...pendingWidgets].slice(0, 20);
       const meta = isObj(payload.metadata) ? payload.metadata : isObj(raw.metadata) ? raw.metadata : {};
       const status = s(payload.status ?? raw.status, 50);
       const newest = Math.max(cur.assistant?.updatedAtMs ?? 0, updated ?? 0) || null;

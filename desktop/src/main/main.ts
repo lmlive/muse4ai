@@ -355,6 +355,7 @@ async function boot(): Promise<void> {
   jobBus.setMaxListeners(0);
   const emit = (type: string, payload: unknown) => {
     if (type === "job" && payload) jobBus.emit("job", payload);
+    if (type === "account" && payload) jobBus.emit("account", payload);
     if (type === "settings" && payload) applyLocale((payload as { language?: unknown }).language);
     const p = payload as { id?: string; accountId?: string } | null;
     const key = type === "notice" ? `notice:${++noticeSeq}` : `${type}:${p?.id ?? p?.accountId ?? ""}`;
@@ -605,6 +606,10 @@ async function boot(): Promise<void> {
     subscribeJobs: (fn) => {
       jobBus.on("job", fn);
       return () => jobBus.off("job", fn);
+    },
+    subscribeAccounts: (fn) => {
+      jobBus.on("account", fn);
+      return () => jobBus.off("account", fn);
     },
     version: app.getVersion(),
     binDir: path.join(paths.local, "bin"),

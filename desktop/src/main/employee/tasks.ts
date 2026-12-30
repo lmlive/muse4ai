@@ -206,7 +206,7 @@ export class TaskService {
     const turns = this.store.listTurns(task.seq).map((turn): TaskTurnView => {
       const job = turn.jobId ? this.host.job(turn.jobId) : null;
       const files = job ? this.host.assets(job.id).filter((a) => !a.trashedAt).map((a) => ({ id: a.id, name: a.filename || a.path.split(/[\\/]/).pop() || a.id, mime: a.mime, bytes: a.bytes, kind: a.kind })) : [];
-      return { ...turn, answer: job && job.resultText !== null ? { text: job.resultText, truncated: job.resultTextTruncated, choices: job.choices ?? [] } : null, files, jobState: job?.state ?? null };
+      return { ...turn, answer: job && job.resultText !== null ? { text: job.resultText, truncated: job.resultTextTruncated, choices: job.choices ?? [], pendingWidgets: job.pendingWidgets ?? [] } : null, files, jobState: job?.state ?? null };
     });
     return { task, turns, events: this.store.listEvents(task.seq) };
   }
@@ -714,7 +714,7 @@ export class TaskService {
     const now = this.now();
     const files = this.host.assets(job.id).filter((a) => !a.trashedAt).length;
     this.sentLogged.delete(job.id);
-    const message = autonomousFollowup({ enabled: !!task.autonomous, count: task.autoReplyCount ?? 0, request: task.prompt, choices: job.choices ?? [], sameConversation: !!job.conversationId && job.accountId === task.accountId });
+    const message = autonomousFollowup({ enabled: !!task.autonomous, count: task.autoReplyCount ?? 0, request: task.prompt, choices: job.choices ?? [], pendingWidgets: job.pendingWidgets ?? [], sameConversation: !!job.conversationId && job.accountId === task.accountId });
     this.store.tx(() => {
       this.store.updateTurn(task.seq, turn.no, { state: "done", endedAt: now, error: null });
       this.store.addEvent(task.seq, "answered", { files: files || null }, now);

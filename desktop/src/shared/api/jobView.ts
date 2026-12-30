@@ -1,4 +1,4 @@
-import { publicMuseText } from "../museChoices";
+import { publicMuseText, type MuseChoice, type MusePendingWidget } from "../museChoices";
 import { tl, type Locale } from "../i18n";
 import { ERROR_LABEL, JOB_LABEL, TERMINAL } from "../jobMachine";
 import type { Asset, ChainPlan, ChainStatus, ExtendMode, Job, JobState } from "../types";
@@ -62,6 +62,8 @@ export interface ApiOutput {
   filename: string | null;
 }
 
+export type ReviewAction = "import" | "dismiss" | "resend";
+
 export interface ApiJob {
   id: string;
   kind: Job["kind"];
@@ -74,6 +76,7 @@ export interface ApiJob {
   error: { code: string; message: string } | null;
   note: string | null;
   needs_human: boolean;
+  review_actions: ReviewAction[];
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -90,7 +93,7 @@ export interface ApiJob {
   /** Build 2.0 — app handle of the Muse conversation (chat turns; Muse videos via their output). */
   conversation_id: string | null;
   /** Build 2.0 R83 — chat only: Muse's answer verbatim (≤ 1 MiB; the full text is an output .md when cut). */
-  result: { text: string; text_truncated: boolean; choices: import("../museChoices").MuseChoice[] } | null;
+  result: { text: string; text_truncated: boolean; choices: MuseChoice[]; pending_widgets: MusePendingWidget[] } | null;
   /** e.g. `outputs_truncated` (more than 20 files or 2 GiB in one turn, R83(c)). */
   warnings: string[];
 }
@@ -108,9 +111,14 @@ export function toApiJob(
   link: (a: Asset) => { url: string; expiresAt: number } | null,
   conversationOf: ConversationOf = noConversation,
   locale?: Locale,
+  reviewActions: ReviewAction[] = [],
 ): ApiJob {
-  const failed = j.state === "failed";
+  const showError = j.state === "failed" || j.state === "needs_review";
   const cancelledNote = j.state === "cancelled" ? j.errorMessage : null;
+  const pendingWidgets = j.pendingWidgets ?? [];
+  const hasResult =
+    ((j.kind === "chat" || !!j.choices?.length || pendingWidgets.length > 0) && j.state === "completed") ||
+    ((j.resultText != null || pendingWidgets.length > 0) && ["needs_review", "failed"].includes(j.state));
   return {
     id: j.id,
     kind: j.kind,
@@ -120,9 +128,10 @@ export function toApiJob(
     state: j.state,
     label: say(locale, JOB_LABEL[j.state])!,
     account: accountAlias,
-    error: failed && j.errorClass ? { code: j.errorClass, message: say(locale, j.errorMessage || ERROR_LABEL[j.errorClass])! } : null,
+    error: showError && j.errorClass ? { code: j.errorClass, message: say(locale, j.errorMessage || ERROR_LABEL[j.errorClass])! } : null,
     note: say(locale, cancelledNote ?? (j.state === "needs_review" ? "Đang chờ người dùng xem trong Muse4AI" : j.state === "retry_wait" ? j.errorMessage : null)),
-    needs_human: j.state === "needs_review",
+    needs_human: j.state === "needs_review" || pendingWidgets.length > 0,
+    review_actions: j.state === "needs_review" ? reviewActions : [],
     created_at: iso(j.createdAt)!,
     updated_at: iso(j.updatedAt)!,
     completed_at: iso(j.completedAt),
@@ -135,7 +144,7 @@ export function toApiJob(
     outputs: assets.map((a) => toApiOutput(a, link, conversationOf)),
     path: j.site === "muse" ? (j.execPath ?? null) : null,
     conversation_id: j.conversationId ?? assets.map((a) => (a.site === "muse" && a.kind === "video" ? conversationOf(a) : null)).find((c) => !!c) ?? null,
-    result: ((j.kind === "chat" || !!j.choices?.length) && j.state === "completed") || (j.resultText != null && ["needs_review", "failed"].includes(j.state)) ? { text: publicMuseText(j.resultText ?? ""), text_truncated: !!j.resultTextTruncated, choices: j.choices ?? [] } : null,
+    result: hasResult ? { text: publicMuseText(j.resultText ?? ""), text_truncated: !!j.resultTextTruncated, choices: j.choices ?? [], pending_widgets: pendingWidgets } : null,
     warnings: j.outputsTruncated ? ["outputs_truncated"] : [],
   };
 }

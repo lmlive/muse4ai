@@ -69,6 +69,7 @@ const turn = z.object({
   status: shortStr(50).nullable(),
   files: z.array(gwFile).max(500),
   choices: z.array(z.object({ options: z.array(shortStr(2000)).min(1).max(20) })).max(20).optional(),
+  pendingWidgets: z.array(z.object({ kind: shortStr(50), title: shortStr(200).optional(), count: z.number().int().positive().max(20) })).max(20).optional(),
 });
 export const HistoryResult = z.object({
   status: z.number().int().nullable(),
